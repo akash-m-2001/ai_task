@@ -1,86 +1,84 @@
+"""SQS-triggered Lambda entry point.
+
+The event source mapping has ReportBatchItemFailures enabled, so the return
+value tells SQS exactly which messages failed. Only those become visible again
+and are retried; after the queue's maxReceiveCount they move to the
+dead-letter queue. Everything else in the batch is deleted as done.
+"""
 import json
 import logging
-import sys
-from task_processor import process_task
+import os
 
-# Configure logging
+import storage
+from task_processor import InvalidTask, process_task
+
 logger = logging.getLogger()
-logger.setLevel(logging.INFO)
+logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
+
+MAX_RECEIVE_COUNT = int(os.getenv("MAX_RECEIVE_COUNT", "3"))
+
 
 def lambda_handler(event, context):
-    """
-    Lambda handler for processing SQS messages.
+    failures = []
+    records = event.get("Records", [])
+    for record in records:
+        if not handle_record(record):
+            failures.append({"itemIdentifier": record["messageId"]})
 
-    Receives messages from SQS queue, processes them, and returns results.
-    Includes error handling and structured logging.
-    """
+    logger.info("processed %d message(s), %d to retry", len(records), len(failures))
+    return {"batchItemFailures": failures}
 
-    logger.info(f"Received event: {json.dumps(event)}")
 
-    results = []
-    failed_messages = []
+def handle_record(record: dict) -> bool:
+    """Process one SQS message. Returns False if SQS should redeliver it."""
+    message_id = record["messageId"]
+    attempt = int(record.get("attributes", {}).get("ApproximateReceiveCount", "1"))
 
     try:
-        # Extract messages from SQS event
-        records = event.get('Records', [])
-        logger.info(f"Processing {len(records)} messages")
+        task = json.loads(record["body"])
+    except json.JSONDecodeError as e:
+        storage.record_failure(message_id, None, attempt, f"invalid JSON: {e}", final=True)
+        logger.warning("message %s: invalid JSON, not retrying", message_id)
+        return True  # retrying can't fix it
 
-        for record in records:
-            try:
-                # Parse SQS message
-                message_id = record.get('messageId')
-                body = json.loads(record['body'])
+    # Producers may supply their own task_id so a resent task is recognised as
+    # the same task (SQS assigns a new messageId to every send).
+    task_id = str(task.get("task_id") or message_id) if isinstance(task, dict) else message_id
+    task_type = task.get("task_type") if isinstance(task, dict) else None
 
-                logger.info(f"Processing message {message_id}: {body}")
+    try:
+        storage.start_attempt(task_id, task_type, attempt)
+    except storage.AlreadySucceeded:
+        logger.info("task %s already succeeded; skipping duplicate delivery", task_id)
+        return True
 
-                # Process task
-                result = process_task(body)
-
-                results.append({
-                    'messageId': message_id,
-                    'status': 'success',
-                    'result': result
-                })
-
-                logger.info(f"Message {message_id} processed successfully: {result}")
-
-            except json.JSONDecodeError as e:
-                logger.error(f"JSON decode error for message {message_id}: {str(e)}")
-                failed_messages.append({
-                    'messageId': message_id,
-                    'error': 'Invalid JSON in message body'
-                })
-
-            except KeyError as e:
-                logger.error(f"Missing required field for message {message_id}: {str(e)}")
-                failed_messages.append({
-                    'messageId': message_id,
-                    'error': f'Missing field: {str(e)}'
-                })
-
-            except Exception as e:
-                logger.error(f"Error processing message {message_id}: {str(e)}", exc_info=True)
-                failed_messages.append({
-                    'messageId': message_id,
-                    'error': str(e)
-                })
-
-        # Return response
-        response = {
-            'statusCode': 200,
-            'successful': len(results),
-            'failed': len(failed_messages),
-            'results': results,
-            'errors': failed_messages if failed_messages else None
-        }
-
-        logger.info(f"Lambda execution complete: {response}")
-        return response
-
+    try:
+        result = process_task(task)
+    except InvalidTask as e:
+        storage.record_failure(task_id, task_type, attempt, f"invalid task: {e}", final=True)
+        logger.warning("task %s: invalid task (%s), not retrying", task_id, e)
+        return True
     except Exception as e:
-        logger.error(f"Unexpected error in lambda_handler: {str(e)}", exc_info=True)
-        return {
-            'statusCode': 500,
-            'error': 'Internal server error',
-            'message': str(e)
-        }
+        return _transient_failure(task_id, task_type, attempt, e)
+
+    try:
+        key = storage.record_success(task_id, task, result, attempt)
+    except Exception as e:
+        return _transient_failure(task_id, task_type, attempt, e)
+
+    logger.info("task %s succeeded on attempt %d -> s3://%s/%s", task_id, attempt, os.getenv("S3_BUCKET_NAME"), key)
+    return True
+
+
+def _transient_failure(task_id: str, task_type, attempt: int, error: Exception) -> bool:
+    final = attempt >= MAX_RECEIVE_COUNT
+    logger.error(
+        "task %s attempt %d/%d failed: %s%s",
+        task_id, attempt, MAX_RECEIVE_COUNT, error, " -> moving to dead-letter queue" if final else "; will retry",
+        exc_info=True,
+    )
+    try:
+        storage.record_failure(task_id, task_type, attempt, f"{type(error).__name__}: {error}", final=final)
+    except Exception:
+        logger.exception("could not record failure for task %s", task_id)
+    return False  # let SQS redeliver it (or dead-letter it on the last attempt)

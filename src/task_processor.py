@@ -1,129 +1,76 @@
+"""Core task logic. Pure functions plus one Bedrock call.
+
+Errors are split by whether retrying can help:
+  * InvalidTask   - the message itself is bad (unknown type, missing field).
+                    Retrying will fail the same way, so the caller records it
+                    as FAILED and does not retry.
+  * anything else - e.g. Bedrock throttling or an outage. Transient, so the
+                    caller reports it to SQS for redelivery (and, after the
+                    max receive count, the dead-letter queue).
+"""
+import json
 import logging
 import os
-import json
+from functools import lru_cache
+
 import boto3
 
-logger = logging.getLogger()
+logger = logging.getLogger(__name__)
 
-# Bedrock model for Q&A (Amazon Nova Lite - budget-friendly)
 BEDROCK_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", "amazon.nova-lite-v1:0")
-bedrock_runtime = boto3.client("bedrock-runtime")
 
-def process_task(task):
-    """
-    Core task processing logic.
-
-    Args:
-        task (dict): Task with 'task_type' and task-specific fields
-
-    Returns:
-        Result of task processing
-
-    Raises:
-        ValueError: If task_type is invalid
-        KeyError: If required fields are missing
-    """
-
-    # Validate task_type
-    if 'task_type' not in task:
-        raise KeyError('task_type')
-
-    task_type = task['task_type']
-    logger.info(f"Processing task type: {task_type}")
-
-    # Execute task based on type
-    if task_type == "uppercase":
-        if 'data' not in task:
-            raise KeyError('data')
-        return task['data'].upper()
-
-    elif task_type == "length":
-        if 'data' not in task:
-            raise KeyError('data')
-        return len(task['data'])
-
-    elif task_type == "reverse":
-        if 'data' not in task:
-            raise KeyError('data')
-        return task['data'][::-1]
-
-    elif task_type == "count_words":
-        if 'data' not in task:
-            raise KeyError('data')
-        return len(task['data'].split())
-
-    elif task_type == "qa":
-        return answer_question(task)
-
-    else:
-        raise ValueError(f"Unknown task type: {task_type}")
+TEXT_TASKS = {
+    "uppercase": lambda text: text.upper(),
+    "reverse": lambda text: text[::-1],
+    "length": len,
+    "count_words": lambda text: len(text.split()),
+}
 
 
-def answer_question(task):
-    """
-    Use AWS Bedrock to answer a question based on context.
+class InvalidTask(ValueError):
+    """The task can never succeed as written; do not retry it."""
 
-    Args:
-        task (dict): Must contain 'question' and 'context' fields
 
-    Returns:
-        Answer string
+@lru_cache(maxsize=1)
+def bedrock_client():
+    # Created once per Lambda execution environment and reused while warm.
+    return boto3.client("bedrock-runtime")
 
-    Raises:
-        KeyError: If required fields are missing
-        ValueError: If Bedrock API call fails
-    """
 
-    if "question" not in task:
-        raise KeyError("question")
-    if "context" not in task:
-        raise KeyError("context")
+def process_task(task: dict):
+    if not isinstance(task, dict):
+        raise InvalidTask("task must be a JSON object")
+    task_type = task.get("task_type")
+    if task_type is None:
+        raise InvalidTask("missing field: task_type")
 
-    question = task["question"]
-    context = task["context"]
+    if task_type in TEXT_TASKS:
+        return TEXT_TASKS[task_type](_require_text(task, "data"))
+    if task_type == "qa":
+        return answer_question(_require_text(task, "question"), _require_text(task, "context"))
+    if task_type == "simulate_failure":
+        # Behaves like an outage: retried, then dead-lettered. For demos and drills.
+        raise RuntimeError(task.get("message", "simulated transient failure"))
+    raise InvalidTask(f"unknown task_type: {task_type!r}")
 
-    logger.info(f"Q&A: question='{question}' context='{context[:50]}...' model={BEDROCK_MODEL_ID}")
 
+def _require_text(task: dict, field: str) -> str:
+    value = task.get(field)
+    if not isinstance(value, str):
+        raise InvalidTask(f"missing or non-string field: {field}")
+    return value
+
+
+def answer_question(question: str, context: str) -> str:
+    """Ask Amazon Nova Lite on Bedrock. Bedrock errors propagate (transient)."""
+    prompt = f"Answer the following question based on the provided context.\n\nContext: {context}\n\nQuestion: {question}"
+    response = bedrock_client().invoke_model(
+        modelId=BEDROCK_MODEL_ID,
+        body=json.dumps({"messages": [{"role": "user", "content": [{"text": prompt}]}]}),
+    )
+    result = json.loads(response["body"].read())
     try:
-        # Prepare prompt for Bedrock (Nova uses messages format)
-        user_message = f"""Answer the following question based on the provided context.
-
-Context: {context}
-
-Question: {question}"""
-
-        # Invoke Bedrock model with messages format
-        response = bedrock_runtime.invoke_model(
-            modelId=BEDROCK_MODEL_ID,
-            body=json.dumps({
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "text": user_message
-                            }
-                        ]
-                    }
-                ]
-            })
-        )
-
-        # Parse response
-        result = json.loads(response["body"].read())
-
-        # Extract answer (Nova returns in output.message.content blocks)
-        answer = "No answer found"
-        if "output" in result and "message" in result["output"]:
-            content = result["output"]["message"].get("content", [])
-            if isinstance(content, list) and len(content) > 0:
-                answer = content[0].get("text", "No answer found").strip()
-        elif "content" in result and isinstance(result["content"], list) and len(result["content"]) > 0:
-            answer = result["content"][0].get("text", "No answer found").strip()
-
-        logger.info(f"Q&A answer: {answer}")
-        return answer
-
-    except Exception as e:
-        logger.error(f"Bedrock API error: {str(e)}")
-        raise ValueError(f"Failed to call Bedrock API: {str(e)}")
+        return result["output"]["message"]["content"][0]["text"].strip()
+    except (KeyError, IndexError, TypeError):
+        logger.error("unexpected Bedrock response shape: %s", json.dumps(result)[:500])
+        raise RuntimeError("unexpected Bedrock response shape")

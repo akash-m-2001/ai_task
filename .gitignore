@@ -42,3 +42,8 @@ Thumbs.db
 
 # Lambda zip
 lambda_function.zip
+
+# Test output
+.coverage
+.pytest_cache/
+htmlcov/
